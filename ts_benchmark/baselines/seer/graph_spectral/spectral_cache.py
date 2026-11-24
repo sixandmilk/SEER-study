@@ -59,6 +59,9 @@ def _write_npz_atomic(path: Path, arrays: Dict[str, np.ndarray]) -> None:
                 os.unlink(candidate)
 
 
+_FINGERPRINT_IDENTITY_FIELDS = ("size_bytes", "mtime_ns")
+
+
 def _file_fingerprint(path: str) -> Dict[str, Any]:
     stat = Path(path).stat()
     return {
@@ -66,6 +69,22 @@ def _file_fingerprint(path: str) -> Dict[str, Any]:
         "size_bytes": int(stat.st_size),
         "mtime_ns": int(stat.st_mtime_ns),
     }
+
+
+def _fingerprints_match(stored: Dict[str, Any], current: Dict[str, Any]) -> bool:
+    """Compare fingerprints by data identity instead of by mount path.
+
+    ``path`` is retained in metadata as provenance, but it is deliberately
+    excluded from the equality check: the same file may be reached as
+    ``D:\\...`` on Windows and ``/mnt/d/...`` under WSL, and that must not be
+    reported as a stale cache.  ``size_bytes`` and ``mtime_ns`` still detect a
+    genuinely replaced dataset.
+    """
+
+    return all(
+        stored.get(field) == current.get(field)
+        for field in _FINGERPRINT_IDENTITY_FIELDS
+    )
 
 
 def save_spectral_cache(
@@ -263,7 +282,7 @@ def load_spectral_cache(
                 "Run with --rebuild."
             )
         current_fingerprint = _file_fingerprint(str(data_path))
-        if stored_fingerprint != current_fingerprint:
+        if not _fingerprints_match(stored_fingerprint, current_fingerprint):
             raise CacheInvalidError(
                 "Dataset fingerprint mismatch; stale cache was not loaded:\n"
                 f"stored={stored_fingerprint}\ncurrent={current_fingerprint}\n"

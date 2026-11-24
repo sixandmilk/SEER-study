@@ -143,6 +143,7 @@ def _build_config(args, training, descriptor_meta, graph_diag, basis) -> Dict[st
             "similarity": "cosine_similarity",
             "edge_weight": "max(cosine_similarity, 0)",
             "knn": "union_kNN_symmetric_max",
+            "positive_neighbor_policy": "top_k_then_drop_nonpositive_v1",
             "self_loops": False,
             "node_definition": "(channel_index, patch_position)",
             "node_index": "channel_index * N + patch_position",
@@ -154,9 +155,7 @@ def _build_config(args, training, descriptor_meta, graph_diag, basis) -> Dict[st
         "laplacian": "I - D^(-1/2) A D^(-1/2)",
         "frequency_bands": {
             "mode": "sorted_eigenvalue_count",
-            "ranges": [[0, 603], [603, 1208], [1208, 1812]]
-            if basis.eigenvalues.shape[0] == 1812
-            else None,
+            "ranges": _frequency_ranges(basis.eigenvalues.shape[0]),
         },
         "descriptor": descriptor_meta,
         "validation": basis.validation,
@@ -270,6 +269,7 @@ def _build_structural_config(args, training) -> Dict[str, Any]:
             "similarity": "cosine_similarity",
             "edge_weight": "max(cosine_similarity, 0)",
             "knn": "union_kNN_symmetric_max",
+            "positive_neighbor_policy": "top_k_then_drop_nonpositive_v1",
             "self_loops": False,
             "node_definition": "(channel_index, patch_position)",
             "node_index": "channel_index * N + patch_position",
@@ -357,16 +357,30 @@ def parse_args():
     parser.add_argument("--pred-len", type=int, default=8)
     parser.add_argument("--k", type=int, default=10)
     parser.add_argument("--num-test", type=int, default=1440)
+    parser.add_argument("--use-ratio-split", action="store_true",
+                        help="Use tv_ratio/train_ratio_in_tv instead of an exact test length")
+    parser.add_argument("--tv-ratio", type=float)
+    parser.add_argument("--train-ratio-in-tv", type=float)
     parser.add_argument("--target-channel", type=int, default=-1)
     parser.add_argument("--all-channels", action="store_true")
     parser.add_argument("--rebuild", action="store_true")
+    parser.add_argument("--reuse-legacy-cache", action="store_true",
+                        help="Require an existing cache; allow a missing legacy policy field")
+    parser.add_argument("--require-matching-horizon", action="store_true",
+                        help="Reject a reused cache built with a different pred_len")
     return parser.parse_args()
 
 
 def main() -> int:
     args = parse_args()
+    if args.use_ratio_split:
+        if args.tv_ratio is None or args.train_ratio_in_tv is None:
+            raise ValueError("Ratio splitting requires --tv-ratio and --train-ratio-in-tv")
+        args.num_test = None
     target_channel = None if args.all_channels else [args.target_channel]
     cache_dir = Path(args.cache_dir).resolve()
+    if args.reuse_legacy_cache and (args.rebuild or not cache_dir.is_dir()):
+        raise ValueError("--reuse-legacy-cache requires an existing cache without --rebuild")
     print(f"data_path={Path(args.data_path).resolve()}")
     print(f"cache_dir={cache_dir}")
     print(f"torch={torch.__version__}; cuda={torch.cuda.is_available()}")
@@ -386,13 +400,28 @@ def main() -> int:
                     pred_len=args.pred_len,
                     target_channel=target_channel,
                     num_test=args.num_test,
+                    tv_ratio=args.tv_ratio,
+                    train_ratio_in_tv=args.train_ratio_in_tv,
                     normalize=True,
                 )
+                structural_config = _build_structural_config(args, expected_training)
+                if args.reuse_legacy_cache:
+                    metadata = json.loads((cache_dir / "metadata.json").read_text(encoding="utf-8"))
+                    if "positive_neighbor_policy" not in metadata["graph_config"]["graph"]:
+                        structural_config["graph_config"]["graph"].pop("positive_neighbor_policy")
+                        print("Legacy cache: positive_neighbor_policy was not recorded")
                 cache = load_spectral_cache(
                     cache_dir,
-                    structural_config=_build_structural_config(args, expected_training),
+                    structural_config=structural_config,
                     data_path=args.data_path,
                 )
+                if args.require_matching_horizon:
+                    cached_horizon = cache["metadata"]["graph_config"]["training"]["pred_len"]
+                    if cached_horizon != args.pred_len:
+                        raise CacheInvalidError(
+                            f"Cache pred_len={cached_horizon}, requested {args.pred_len}; "
+                            "use a separate cache directory or --rebuild"
+                        )
             except CacheInvalidError as exc:
                 print(f"CACHE_INVALID: {exc}", file=sys.stderr)
                 return 2
@@ -424,6 +453,8 @@ def main() -> int:
             pred_len=args.pred_len,
             target_channel=target_channel,
             num_test=args.num_test,
+                    tv_ratio=args.tv_ratio,
+                    train_ratio_in_tv=args.train_ratio_in_tv,
             normalize=True,
         )
         load_seconds = time.perf_counter() - stage_start

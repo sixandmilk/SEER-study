@@ -342,7 +342,7 @@ def build_union_knn_graph(
     *,
     k: int = 10,
 ) -> Tuple[np.ndarray, Dict[str, Any]]:
-    """Build the required positive-weight union-kNN cosine graph."""
+    """Build a union-kNN graph retaining at most k positive neighbors per node."""
 
     z = np.asarray(descriptors, dtype=np.float64)
     if z.ndim != 2 or z.shape[0] < 2:
@@ -361,17 +361,16 @@ def build_union_knn_graph(
     neighbor_indices = np.argpartition(-similarity, kth=k - 1, axis=1)[:, :k]
     adjacency = np.zeros((v, v), dtype=np.float64)
     selected_weights = []
+    retained_counts = []
     for i in range(v):
         neighbors = neighbor_indices[i]
         weights = np.maximum(similarity[i, neighbors], 0.0)
-        if np.any(weights <= 0) or not np.isfinite(weights).all():
-            count = int(np.count_nonzero(weights <= 0))
-            raise GraphConstructionError(
-                f"Node {i} has {count} non-positive selected kNN edge weights; "
-                "the requested max(cosine_similarity, 0) rule would create invalid edges."
-            )
-        adjacency[i, neighbors] = weights
-        selected_weights.append(weights)
+        if not np.isfinite(weights).all():
+            raise GraphConstructionError(f"Node {i} has non-finite selected edge weights")
+        positive = weights > 0
+        adjacency[i, neighbors[positive]] = weights[positive]
+        selected_weights.append(weights[positive])
+        retained_counts.append(int(positive.sum()))
 
     adjacency = np.maximum(adjacency, adjacency.T)
     np.fill_diagonal(adjacency, 0.0)
@@ -386,7 +385,13 @@ def build_union_knn_graph(
         )
     diagnostics = {
         "k": int(k),
-        "directed_edge_count_before_union": int(v * k),
+        "candidate_directed_edge_count": int(v * k),
+        "directed_edge_count_before_union": int(sum(retained_counts)),
+        "filtered_nonpositive_edge_count": int(v * k - sum(retained_counts)),
+        "positive_neighbors_before_union": retained_counts,
+        "positive_neighbor_count_min": int(min(retained_counts)),
+        "positive_neighbor_count_max": int(max(retained_counts)),
+        "positive_neighbor_count_mean": float(np.mean(retained_counts)),
         "undirected_edge_count": int(np.count_nonzero(np.triu(adjacency > 0, 1))),
         "positive_edge_count": int(np.count_nonzero(adjacency > 0)),
         "minimum_edge_weight": float(adjacency[adjacency > 0].min()),

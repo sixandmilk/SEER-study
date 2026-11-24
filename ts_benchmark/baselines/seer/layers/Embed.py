@@ -81,6 +81,9 @@ class AugmentedEmbedding(nn.Module):
                 data_path=getattr(config, "graph_spectral_data_path", None),
                 channel_order=list(channel_order),
                 target_channel=getattr(config, "graph_spectral_target_channel", None),
+                energy_router=getattr(config, "graph_spectral_energy_router", False),
+                band_mode=getattr(config, "graph_spectral_band_mode", "fixed_index"),
+                band_sharpness=getattr(config, "graph_spectral_band_sharpness", 20.0),
             )
             self.gated_residual_fusion = GatedResidualFusion(d_model)
         # Residual dropout

@@ -13,6 +13,7 @@ message passing.
 """
 
 from __future__ import annotations
+import math
 
 from pathlib import Path
 from typing import Optional
@@ -49,6 +50,9 @@ class GraphSpectralBranch(nn.Module):
         data_path: Optional[str | Path] = None,
         channel_order: Optional[list[str]] = None,
         target_channel: Optional[list[int]] = None,
+        energy_router: bool = False,
+        band_mode: str = "fixed_index",
+        band_sharpness: float = 20.0,
     ) -> None:
         super().__init__()
         if graph_hidden_dim <= 0:
@@ -147,10 +151,68 @@ class GraphSpectralBranch(nn.Module):
         self.register_buffer("eigenvectors", eigenvectors, persistent=False)
         self.register_buffer("eigenvalues", eigenvalues, persistent=False)
         self.register_buffer("band_masks", band_masks, persistent=False)
+        self.band_mode = band_mode
+        if band_mode not in ("fixed_index", "fixed_soft", "learnable_soft"):
+            raise ValueError(f"Unknown band mode: {band_mode}")
+        if band_mode != "fixed_index":
+            if energy_router:
+                raise ValueError("Soft band experiments require the original Router")
+            if not math.isfinite(band_sharpness) or not 0 < band_sharpness <= torch.finfo(torch.float32).max:
+                raise ValueError("Band sharpness must be positive and representable in float32")
+            self.band_sharpness = band_sharpness
+            span = eigenvalues[-1] - eigenvalues[0]
+            if not torch.isfinite(span) or span <= 1e-6 or (eigenvalues.diff() < 0).any():
+                raise ValueError("Soft bands require a sorted, non-degenerate spectrum")
+            q = (eigenvalues - eigenvalues[0]) / span
+            cuts = band_masks.sum(dim=1).cumsum(0)[:2].long()
+            expected = torch.nn.functional.one_hot(
+                torch.bucketize(torch.arange(q.numel()), cuts, right=True), 3
+            ).T
+            if not torch.equal(expected, band_masks) or (band_masks.sum(1) == 0).any():
+                raise ValueError("Soft band initialization requires three contiguous hard bands")
+            boundaries = (q[cuts - 1] + q[cuts]) * 0.5
+            gaps = torch.cat((boundaries[:1], boundaries.diff(), 1 - boundaries[1:]))
+            if (gaps <= 1e-6).any():
+                gaps = torch.full_like(gaps, 1 / 3)
+            logits = (gaps - 1e-6).log()
+            logits = logits[:2] - logits[2]
+            self.register_buffer("frequency_coordinate", q, persistent=False)
+            if band_mode == "learnable_soft":
+                self.band_logits = nn.Parameter(logits)
+            else:
+                self.register_buffer("band_logits", logits, persistent=False)
 
         self.input_projection = nn.Linear(self.d_model, self.graph_hidden_dim)
         self.router = nn.Linear(self.d_model, 3)
         self.output_projection = nn.Linear(self.graph_hidden_dim, self.d_model)
+        if energy_router:
+            # Preserve the initialization RNG stream of downstream F0 layers.
+            with torch.random.fork_rng(devices=[]):
+                self.energy_projection = nn.Linear(3, 3, bias=False)
+            nn.init.zeros_(self.energy_projection.weight)
+
+    def band_boundaries(self) -> torch.Tensor:
+        logits = self.band_logits.float()
+        gaps = torch.cat((logits, logits.new_zeros(1))).softmax(0)
+        # A positive floor preserves strict ordering even when softmax saturates.
+        gaps = gaps * (1 - 3e-6) + 1e-6
+        return gaps[:2].cumsum(0)
+
+    def frequency_masks(self) -> torch.Tensor:
+        if self.band_mode == "fixed_index":
+            return self.band_masks
+        coordinate = self.frequency_coordinate.float()
+        low, upper = torch.sigmoid(
+            self.band_sharpness * (self.band_boundaries()[:, None] - coordinate)
+        )
+        return torch.stack((low, upper - low, 1 - upper))
+
+    @staticmethod
+    def normalized_band_energy(band_nodes: torch.Tensor) -> torch.Tensor:
+        eps = 1e-6
+        energy = (band_nodes.float().square().mean(dim=-1) + eps).log()
+        centered = energy - energy.mean(dim=-1, keepdim=True)
+        return centered / (centered.square().mean(dim=-1, keepdim=True) + eps).sqrt()
 
     def _validate_node_mapping(self, mapping, channel_order: list[str]) -> None:
         if len(channel_order) != self.channel_count:
@@ -188,12 +250,32 @@ class GraphSpectralBranch(nn.Module):
             )
 
         z = self.input_projection(h0)  # [B,V,Hg]
+        # ``.to`` is a no-op for fp32 training and only casts under AMP, where
+        # the fixed basis must follow the autocast dtype to avoid mixed-dtype
+        # matmul errors.  The cast never creates gradients for the basis.
+        basis = self.eigenvectors.to(dtype=z.dtype)
+        masks = self.frequency_masks().to(dtype=z.dtype)
         # U is stored node-by-mode, so U^T Z projects nodes to graph modes.
-        z_spec = torch.einsum("vm,bvh->bmh", self.eigenvectors, z)
-        band_spec = z_spec.unsqueeze(1) * self.band_masks.unsqueeze(0).unsqueeze(-1)
+        z_spec = torch.einsum("vm,bvh->bmh", basis, z)
+        band_spec = z_spec.unsqueeze(1) * masks.unsqueeze(0).unsqueeze(-1)
         # Return each filtered band to node space: [B,V,3,Hg].
-        band_nodes = torch.einsum("vm,bkmh->bvkh", self.eigenvectors, band_spec)
-        router_weights = torch.softmax(self.router(h0), dim=-1)  # [B,V,3]
+        band_nodes = torch.einsum("vm,bkmh->bvkh", basis, band_spec)
+        logits = self.router(h0)
+        if hasattr(self, "energy_projection"):
+            energy = self.normalized_band_energy(band_nodes)
+            logits = logits + self.energy_projection(
+                energy.to(dtype=self.energy_projection.weight.dtype)
+            ).to(dtype=logits.dtype)
+        router_weights = torch.softmax(logits, dim=-1)  # [B,V,3]
+        if hasattr(self, "energy_projection") and getattr(self, "collect_diagnostics", False):
+            weights = router_weights.float()
+            self.diagnostics = {
+                "router_mean": weights.mean(dim=(0, 1)),
+                "router_entropy": -(weights * weights.clamp_min(1e-30).log()).sum(-1).mean(),
+                "energy_mean": energy.mean(dim=(0, 1)),
+                "energy_std": energy.std(dim=(0, 1), unbiased=False),
+                "energy_projection_norm": self.energy_projection.weight.norm(),
+            }
         z_graph = (band_nodes * router_weights.unsqueeze(-1)).sum(dim=2)
         return self.output_projection(z_graph)
 
@@ -203,12 +285,14 @@ class GatedResidualFusion(nn.Module):
 
     def __init__(self, d_model: int) -> None:
         super().__init__()
-        self.graph_projection = nn.Linear(d_model, d_model)
         self.gate = nn.Sequential(
             nn.Linear(2 * d_model, d_model),
             nn.GELU(),
             nn.Linear(d_model, d_model),
         )
+        # Negative bias keeps sigmoid(gate) small at initialization so the
+        # fused representation starts close to the original SEER branch.
+        nn.init.constant_(self.gate[-1].bias, -2.0)
 
     def forward(self, h_seer: torch.Tensor, h_graph: torch.Tensor) -> torch.Tensor:
         if h_seer.shape != h_graph.shape:
@@ -217,5 +301,6 @@ class GatedResidualFusion(nn.Module):
                 f"and {tuple(h_graph.shape)}"
             )
         gate = torch.sigmoid(self.gate(torch.cat([h_seer, h_graph], dim=-1)))
-        return h_seer + gate * self.graph_projection(h_graph)
-
+        if getattr(self, "collect_diagnostics", False):
+            self.gate_mean = gate.float().mean()
+        return h_seer + gate * h_graph

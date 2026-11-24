@@ -19,10 +19,13 @@ venv/
 .DS_Store
 
 # Experiment logs
-logs/WF151_SEER/*
+logs/*
 
 # Offline graph-spectral caches
-checkpoints/graph_spectral/WF151/*
+checkpoints/graph_spectral/*
 
 # pdf
 *.pdf
+
+# docs
+docs/*

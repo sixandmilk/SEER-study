@@ -1,3 +1,9 @@
+import json
+import time
+from pathlib import Path
+
+import torch
+
 from ts_benchmark.baselines.deep_forecasting_model_base import DeepForecastingModelBase
 from ts_benchmark.baselines.seer.models.seer_model import SEERModel
 
@@ -34,6 +40,9 @@ MODEL_HYPER_PARAMS = {
     # The graph branch is opt-in so existing non-WF151 experiments keep the
     # original SEER computation unless a compatible spectral cache is supplied.
     "graph_spectral_enabled": False,
+    "graph_spectral_energy_router": False,
+    "graph_spectral_band_mode": "fixed_index",
+    "graph_spectral_band_sharpness": 20.0,
     "graph_hidden_dim": 32,
     "graph_spectral_knn_k": 10,
     "graph_spectral_cache_dir": None,
@@ -70,7 +79,15 @@ class SEER(DeepForecastingModelBase):
         """
         Initializes the underlying SEERModel instance using the unified configuration.
         """
-        return SEERModel(self.config)
+        model = SEERModel(self.config)
+        if getattr(self.config, "spectral_band_checkpoint", None):
+            branch = model.augmented_embedding.graph_spectral_branch
+            if branch.band_mode != "fixed_index":
+                print(json.dumps({
+                    "initial_band_boundaries": branch.band_boundaries().detach().tolist(),
+                    "band_sharpness": branch.band_sharpness,
+                }), flush=True)
+        return model
 
     def multi_forecasting_hyper_param_tune(self, train_data):
         super().multi_forecasting_hyper_param_tune(train_data)
@@ -79,6 +96,76 @@ class SEER(DeepForecastingModelBase):
     def single_forecasting_hyper_param_tune(self, train_data):
         super().single_forecasting_hyper_param_tune(train_data)
         self.config.model_channel_order = [str(name) for name in train_data.columns]
+
+    def forecast_fit(self, *args, **kwargs):
+        if not getattr(self.config, "energy_router_checkpoint", None):
+            return super().forecast_fit(*args, **kwargs)
+        started = time.perf_counter()
+        if torch.cuda.is_available():
+            torch.cuda.reset_peak_memory_stats()
+        result = super().forecast_fit(*args, **kwargs)
+        print(json.dumps({
+            "training_seconds": time.perf_counter() - started,
+            "peak_cuda_allocated_bytes": (
+                torch.cuda.max_memory_allocated() if torch.cuda.is_available() else None
+            ),
+        }), flush=True)
+        return result
+
+    def validate(self, valid_data_loader, series_dim, criterion):
+        if not getattr(self.config, "energy_router_checkpoint", None):
+            return super().validate(valid_data_loader, series_dim, criterion)
+        model = self.model.module if isinstance(self.model, torch.nn.DataParallel) else self.model
+        embedding = model.augmented_embedding
+        branch, fusion = embedding.graph_spectral_branch, embedding.gated_residual_fusion
+        self._energy_validation_mse = None
+        batch_count = 0
+
+        def batches():
+            nonlocal batch_count
+            for index, batch in enumerate(valid_data_loader):
+                batch_count += 1
+                branch.collect_diagnostics = fusion.collect_diagnostics = index == 0
+                yield batch
+
+        self._energy_validation_series_dim = series_dim
+        try:
+            loss = super().validate(batches(), series_dim, criterion)
+        finally:
+            branch.collect_diagnostics = fusion.collect_diagnostics = False
+            self._energy_validation_series_dim = None
+        self._energy_validation = {
+            **{name: value.tolist() for name, value in branch.diagnostics.items()},
+            "gate_mean": fusion.gate_mean.item(),
+            "validation_mae": float(loss),
+            "validation_mse": self._energy_validation_mse.item() / batch_count,
+        }
+        return loss
+
+    def save_checkpoint(self, model):
+        state = super().save_checkpoint(model)
+        path = getattr(self.config, "energy_router_checkpoint", None)
+        if path:
+            path = Path(path)
+            temporary = path.with_suffix(".tmp")
+            torch.save(state, temporary)
+            temporary.replace(path)
+            print(json.dumps({"checkpoint": str(path), **self._energy_validation}), flush=True)
+        band_path = getattr(self.config, "spectral_band_checkpoint", None)
+        if band_path:
+            path = Path(band_path)
+            temporary = path.with_suffix(".tmp")
+            torch.save(state, temporary)
+            temporary.replace(path)
+            module = model.module if isinstance(model, torch.nn.DataParallel) else model
+            branch = module.augmented_embedding.graph_spectral_branch
+            with torch.no_grad():
+                if branch.band_mode != "fixed_index":
+                    print(json.dumps({
+                        "band_boundaries": branch.band_boundaries().tolist(),
+                        "band_mask_mass": branch.frequency_masks().mean(dim=1).tolist(),
+                    }), flush=True)
+        return state
 
     def _process(self, input, target, input_mark, target_mark):
         """
@@ -97,6 +184,15 @@ class SEER(DeepForecastingModelBase):
         """
         # SEERModel's forward pass requires 'input' and 'input_mark'.
         output, loss_importance = self.model(input, input_mark)
+        series_dim = getattr(self, "_energy_validation_series_dim", None)
+        if series_dim is not None:
+            horizon = self.config.horizon
+            error = output[:, -horizon:, :series_dim] - target[:, -horizon:, :series_dim]
+            mse = error.square().mean()
+            if self._energy_validation_mse is None:
+                self._energy_validation_mse = mse
+            else:
+                self._energy_validation_mse += mse
 
         # The training loop in the base class expects a dictionary.
         # It will use 'output' to calculate the primary loss (e.g., MSE, MAE)
