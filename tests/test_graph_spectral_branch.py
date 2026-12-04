@@ -302,6 +302,47 @@ class GraphSpectralBranchTest(unittest.TestCase):
             <= set(dict(enabled.named_parameters()))
         )
 
+    def test_prediction_plugin_with_frozen_backbone(self):
+        backbone = SEERModel(_config(graph_spectral_enabled=False)).eval()
+        with tempfile.TemporaryDirectory() as directory:
+            checkpoint = Path(directory) / "backbone.pt"
+            torch.save(backbone.state_dict(), checkpoint)
+            model = SEERModel(_config(
+                graph_spectral_placement="prediction",
+                graph_spectral_backbone_checkpoint=str(checkpoint),
+            )).train()
+
+        plugin = model.graph_prediction_plugin
+        self.assertFalse(model.augmented_embedding.graph_spectral_enabled)
+        self.assertFalse(model.augmented_embedding.training)
+        self.assertTrue(plugin.training)
+        history = torch.randn(1, 96, 151)
+        marks = torch.randn(1, 96, 4)
+        with torch.no_grad():
+            expected, _ = backbone(history, marks)
+        self.assertEqual(plugin.patch_count, 1)
+        self.assertEqual(plugin.pad_steps, 2)
+        identity = plugin.graph_spectral_branch.eigenvectors.clone()
+        plugin.fit_basis([expected])
+        self.assertFalse(torch.equal(plugin.graph_spectral_branch.eigenvectors, identity))
+        self.assertIn("graph_spectral_branch.eigenvectors", plugin.state_dict())
+        with patch.object(plugin, "embed_prediction", wraps=plugin.embed_prediction) as embed:
+            predicted, _ = model(history, marks)
+        torch.testing.assert_close(embed.call_args.args[0], expected.transpose(1, 2))
+        self.assertEqual(predicted.shape, expected.shape)
+        self.assertTrue(torch.isfinite(predicted).all())
+        self.assertFalse(torch.allclose(predicted, expected))
+        predicted.square().mean().backward()
+        self.assertIsNotNone(plugin.graph_gate.grad)
+        self.assertIsNotNone(plugin.linear_gate.grad)
+        self.assertIsNone(model.head.linear.weight.grad)
+
+        with torch.no_grad():
+            plugin.graph_gate.fill_(-100)
+            plugin.linear_gate.fill_(-100)
+            predicted, _ = model.eval()(history, marks)
+        torch.testing.assert_close(predicted, expected)
+
     def test_seer_model_forward_interface_is_unchanged(self):
         model = SEERModel(_config()).eval()
         input_tensor = torch.randn(1, 96, 151)

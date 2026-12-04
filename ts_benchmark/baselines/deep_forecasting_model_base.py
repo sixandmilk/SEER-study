@@ -357,6 +357,9 @@ class DeepForecastingModelBase(ModelBase):
         self.model.train()
         return total_loss
 
+    def _prepare_forecasting_model(self, device):
+        self.model.to(device)
+
     def forecast_fit(
         self,
         train_valid_data: pd.DataFrame,
@@ -434,16 +437,14 @@ class DeepForecastingModelBase(ModelBase):
             drop_last=train_drop_last,
         )
 
-        # Define the loss function and optimizer
-        criterion, optimizer = self._init_criterion_and_optimizer()
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        self._prepare_forecasting_model(device)
 
+        criterion, optimizer = self._init_criterion_and_optimizer()
         if config.use_amp == 1:
             scaler = torch.cuda.amp.GradScaler()
 
-        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-
         self.early_stopping = self._init_early_stopping()
-        self.model.to(device)
         total_params = sum(
             p.numel() for p in self.model.parameters() if p.requires_grad
         )
@@ -498,6 +499,10 @@ class DeepForecastingModelBase(ModelBase):
 
             if self.config.lradj != "TST":
                 self._adjust_lr(optimizer, epoch + 1, config)
+
+    def _inverse_forecast_scale(self, predictions):
+        flat = predictions.reshape(-1, predictions.shape[-1])
+        return self.scaler.inverse_transform(flat).reshape(predictions.shape)
 
     def forecast(
         self,
@@ -576,7 +581,7 @@ class DeepForecastingModelBase(ModelBase):
 
                 if answer.shape[0] >= horizon:
                     if self.config.norm:
-                        answer[-horizon:] = self.scaler.inverse_transform(
+                        answer[-horizon:] = self._inverse_forecast_scale(
                             answer[-horizon:]
                         )
                     return answer[-horizon:, :series_dim]
@@ -649,10 +654,7 @@ class DeepForecastingModelBase(ModelBase):
         answers = self._perform_rolling_predictions(horizon, input_np, all_mark, device)
 
         if self.config.norm:
-            flattened_data = answers.reshape((-1, answers.shape[-1]))
-            answers = self.scaler.inverse_transform(flattened_data).reshape(
-                answers.shape
-            )
+            answers = self._inverse_forecast_scale(answers)
 
         return answers[..., :series_dim]
 

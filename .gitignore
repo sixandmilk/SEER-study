@@ -1,7 +1,10 @@
 
-# Dataset and experiment results
-dataset/
-result/
+# Local data and experiment artifacts
+/dataset/
+/result/
+/logs/
+/checkpoints/
+/_tmp_check_cache.*
 
 # IDE settings
 .idea/
@@ -12,20 +15,19 @@ result/
 
 # Python environment and cache
 venv/
+.venv/
+.pytest_cache/
 **/__pycache__/
 *.py[cod]
 
 # System files
 .DS_Store
 
-# Experiment logs
-logs/*
-
-# Offline graph-spectral caches
-checkpoints/graph_spectral/*
-
 # pdf
 *.pdf
 
 # docs
 docs/*
+!docs/experiments/
+docs/experiments/*
+!docs/experiments/WF151_G1_GraphOnly.md

@@ -7,7 +7,7 @@ from ts_benchmark.baselines.seer.layers.linear_extractor_cluster import (
 )
 from ts_benchmark.baselines.seer.layers.graph_spectral_branch import (
     GatedResidualFusion,
-    GraphSpectralBranch,
+    build_graph_spectral_branch,
 )
 
 
@@ -54,36 +54,11 @@ class AugmentedEmbedding(nn.Module):
         self.cluster = Linear_extractor_cluster(config)
         self.graph_spectral_enabled = bool(
             getattr(config, "graph_spectral_enabled", False)
+            and getattr(config, "graph_spectral_placement", "embedding") == "embedding"
         )
         if self.graph_spectral_enabled:
-            cache_dir = getattr(config, "graph_spectral_cache_dir", None)
-            channel_order = getattr(config, "model_channel_order", None)
-            if cache_dir is None:
-                raise ValueError(
-                    "graph_spectral_cache_dir is required when "
-                    "graph_spectral_enabled=True"
-                )
-            if channel_order is None:
-                raise ValueError(
-                    "model_channel_order is required to validate graph node order "
-                    "when graph_spectral_enabled=True"
-                )
-            self.graph_spectral_branch = GraphSpectralBranch(
-                d_model=d_model,
-                graph_hidden_dim=int(getattr(config, "graph_hidden_dim", 32)),
-                channel_count=int(config.enc_in),
-                patch_count=int((config.seq_len - patch_len) / stride + 2),
-                seq_len=config.seq_len,
-                patch_len=patch_len,
-                stride=stride,
-                graph_k=int(getattr(config, "graph_spectral_knn_k", 10)),
-                cache_dir=cache_dir,
-                data_path=getattr(config, "graph_spectral_data_path", None),
-                channel_order=list(channel_order),
-                target_channel=getattr(config, "graph_spectral_target_channel", None),
-                energy_router=getattr(config, "graph_spectral_energy_router", False),
-                band_mode=getattr(config, "graph_spectral_band_mode", "fixed_index"),
-                band_sharpness=getattr(config, "graph_spectral_band_sharpness", 20.0),
+            self.graph_spectral_branch = build_graph_spectral_branch(
+                config, d_model, patch_len, stride
             )
             self.gated_residual_fusion = GatedResidualFusion(d_model)
         # Residual dropout

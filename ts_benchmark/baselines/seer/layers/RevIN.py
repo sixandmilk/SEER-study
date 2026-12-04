@@ -51,13 +51,18 @@ class RevIN(nn.Module):
             x = x + self.affine_bias
         return x
 
-    def _denormalize(self, x):
+    def denormalize_channel(self, x, channel: int):
+        if x.shape[-1] != 1 or not 0 <= channel < self.num_features:
+            raise ValueError("RevIN channel denormalization requires one valid channel")
+        return self._denormalize(x, slice(channel, channel + 1))
+
+    def _denormalize(self, x, channels=slice(None)):
         if self.affine:
-            x = x - self.affine_bias
-            x = x / (self.affine_weight + self.eps * self.eps)
-        x = x * self.stdev
+            x = x - self.affine_bias[channels]
+            x = x / (self.affine_weight[channels] + self.eps * self.eps)
+        x = x * self.stdev[..., channels]
         if self.subtract_last:
-            x = x + self.last
+            x = x + self.last[..., channels]
         else:
-            x = x + self.mean
+            x = x + self.mean[..., channels]
         return x

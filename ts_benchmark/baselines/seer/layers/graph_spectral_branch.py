@@ -46,13 +46,14 @@ class GraphSpectralBranch(nn.Module):
         patch_len: int,
         stride: int,
         graph_k: int,
-        cache_dir: str | Path,
+        cache_dir: str | Path | None,
         data_path: Optional[str | Path] = None,
         channel_order: Optional[list[str]] = None,
         target_channel: Optional[list[int]] = None,
         energy_router: bool = False,
         band_mode: str = "fixed_index",
         band_sharpness: float = 20.0,
+        pred_len: Optional[int] = None,
     ) -> None:
         super().__init__()
         if graph_hidden_dim <= 0:
@@ -63,65 +64,74 @@ class GraphSpectralBranch(nn.Module):
         self.patch_count = int(patch_count)
         self.node_count = self.channel_count * self.patch_count
 
-        expected_config = {
-            "training": {
-                "seq_len": int(seq_len),
-                "patch_len": int(patch_len),
-                "stride": int(stride),
-            },
-            "graph": {
-                "k": int(graph_k),
-                "C": self.channel_count,
-                "N": self.patch_count,
-                "V": self.node_count,
-                "similarity": "cosine_similarity",
-                "edge_weight": "max(cosine_similarity, 0)",
-                "knn": "union_kNN_symmetric_max",
-                "self_loops": False,
-                "node_definition": "(channel_index, patch_position)",
-                "node_index": "channel_index * N + patch_position",
-            },
-            "laplacian": "I - D^(-1/2) A D^(-1/2)",
-            "frequency_bands": {"mode": "sorted_eigenvalue_count"},
-            "descriptor": {
-                "descriptor_names": [
-                    "mean",
-                    "std",
-                    "rms",
-                    "linear_slope",
-                    "quantile_25",
-                    "quantile_50",
-                    "quantile_75",
-                ],
-                "patch_count": self.patch_count,
-            },
-            "validation": {"validation_pass": True},
-        }
-        if channel_order is not None:
-            expected_config["training"]["model_channel_order"] = list(channel_order)
-            expected_config["training"]["channel_names"] = list(channel_order)
-            expected_config["channel_names"] = list(channel_order)
-        if target_channel is not None:
-            expected_config["training"]["target_channel"] = list(target_channel)
-        cache = load_spectral_cache(
-            cache_dir,
-            expected_config=expected_config,
-            data_path=data_path,
-        )
-        cache_tensors = cache_arrays_to_torch(cache, device="cpu")
-        if channel_order is not None:
-            self._validate_node_mapping(
-                cache["metadata"].get("node_mapping", []), list(channel_order)
+        if cache_dir is None:
+            eigenvectors = torch.eye(self.node_count)
+            eigenvalues = torch.linspace(0, 2, self.node_count)
+            band_masks = torch.zeros(3, self.node_count)
+            for index, modes in enumerate(torch.arange(self.node_count).tensor_split(3)):
+                band_masks[index, modes] = 1
+        else:
+            expected_config = {
+                "training": {
+                    "seq_len": int(seq_len),
+                    "patch_len": int(patch_len),
+                    "stride": int(stride),
+                },
+                "graph": {
+                    "k": int(graph_k),
+                    "C": self.channel_count,
+                    "N": self.patch_count,
+                    "V": self.node_count,
+                    "similarity": "cosine_similarity",
+                    "edge_weight": "max(cosine_similarity, 0)",
+                    "knn": "union_kNN_symmetric_max",
+                    "self_loops": False,
+                    "node_definition": "(channel_index, patch_position)",
+                    "node_index": "channel_index * N + patch_position",
+                },
+                "laplacian": "I - D^(-1/2) A D^(-1/2)",
+                "frequency_bands": {"mode": "sorted_eigenvalue_count"},
+                "descriptor": {
+                    "descriptor_names": [
+                        "mean",
+                        "std",
+                        "rms",
+                        "linear_slope",
+                        "quantile_25",
+                        "quantile_50",
+                        "quantile_75",
+                    ],
+                    "patch_count": self.patch_count,
+                },
+                "validation": {"validation_pass": True},
+            }
+            if channel_order is not None:
+                expected_config["training"]["model_channel_order"] = list(channel_order)
+                expected_config["training"]["channel_names"] = list(channel_order)
+                expected_config["channel_names"] = list(channel_order)
+            if target_channel is not None:
+                expected_config["training"]["target_channel"] = list(target_channel)
+            if pred_len is not None:
+                expected_config["training"]["pred_len"] = int(pred_len)
+            cache = load_spectral_cache(
+                cache_dir,
+                expected_config=expected_config,
+                data_path=data_path,
             )
-        eigenvectors = (
-            cache_tensors["eigenvectors"].detach().to(dtype=torch.float32).clone()
-        )
-        eigenvalues = (
-            cache_tensors["eigenvalues"].detach().to(dtype=torch.float32).clone()
-        )
-        band_masks = (
-            cache_tensors["band_masks"].detach().to(dtype=torch.float32).clone()
-        )
+            cache_tensors = cache_arrays_to_torch(cache, device="cpu")
+            if channel_order is not None:
+                self._validate_node_mapping(
+                    cache["metadata"].get("node_mapping", []), list(channel_order)
+                )
+            eigenvectors = (
+                cache_tensors["eigenvectors"].detach().to(dtype=torch.float32).clone()
+            )
+            eigenvalues = (
+                cache_tensors["eigenvalues"].detach().to(dtype=torch.float32).clone()
+            )
+            band_masks = (
+                cache_tensors["band_masks"].detach().to(dtype=torch.float32).clone()
+            )
         if eigenvectors.shape != (self.node_count, self.node_count):
             raise ValueError(
                 "Spectral eigenvectors shape mismatch: "
@@ -145,12 +155,11 @@ class GraphSpectralBranch(nn.Module):
         ):
             raise ValueError("Frequency bands must cover every spectral mode exactly once")
 
-        # These are deliberately buffers rather than Parameters.  persistent=False
-        # avoids copying the large fixed basis into every model checkpoint while
-        # retaining automatic device movement with the module.
-        self.register_buffer("eigenvectors", eigenvectors, persistent=False)
-        self.register_buffer("eigenvalues", eigenvalues, persistent=False)
-        self.register_buffer("band_masks", band_masks, persistent=False)
+        # Embed the calibrated prediction basis in the checkpoint. Legacy
+        # embedding and GraphOnly checkpoints still use their external cache.
+        self.register_buffer("eigenvectors", eigenvectors, persistent=cache_dir is None)
+        self.register_buffer("eigenvalues", eigenvalues, persistent=cache_dir is None)
+        self.register_buffer("band_masks", band_masks, persistent=cache_dir is None)
         self.band_mode = band_mode
         if band_mode not in ("fixed_index", "fixed_soft", "learnable_soft"):
             raise ValueError(f"Unknown band mode: {band_mode}")
@@ -160,22 +169,27 @@ class GraphSpectralBranch(nn.Module):
             if not math.isfinite(band_sharpness) or not 0 < band_sharpness <= torch.finfo(torch.float32).max:
                 raise ValueError("Band sharpness must be positive and representable in float32")
             self.band_sharpness = band_sharpness
-            span = eigenvalues[-1] - eigenvalues[0]
-            if not torch.isfinite(span) or span <= 1e-6 or (eigenvalues.diff() < 0).any():
-                raise ValueError("Soft bands require a sorted, non-degenerate spectrum")
-            q = (eigenvalues - eigenvalues[0]) / span
-            cuts = band_masks.sum(dim=1).cumsum(0)[:2].long()
-            expected = torch.nn.functional.one_hot(
-                torch.bucketize(torch.arange(q.numel()), cuts, right=True), 3
-            ).T
-            if not torch.equal(expected, band_masks) or (band_masks.sum(1) == 0).any():
-                raise ValueError("Soft band initialization requires three contiguous hard bands")
-            boundaries = (q[cuts - 1] + q[cuts]) * 0.5
-            gaps = torch.cat((boundaries[:1], boundaries.diff(), 1 - boundaries[1:]))
-            if (gaps <= 1e-6).any():
-                gaps = torch.full_like(gaps, 1 / 3)
-            logits = (gaps - 1e-6).log()
-            logits = logits[:2] - logits[2]
+            if cache_dir is None:
+                # Prediction plugins learn cutoffs over sorted mode indices.
+                q = torch.linspace(0, 1, self.node_count)
+                logits = torch.zeros(2)
+            else:
+                span = eigenvalues[-1] - eigenvalues[0]
+                if not torch.isfinite(span) or span <= 1e-6 or (eigenvalues.diff() < 0).any():
+                    raise ValueError("Soft bands require a sorted, non-degenerate spectrum")
+                q = (eigenvalues - eigenvalues[0]) / span
+                cuts = band_masks.sum(dim=1).cumsum(0)[:2].long()
+                expected = torch.nn.functional.one_hot(
+                    torch.bucketize(torch.arange(q.numel()), cuts, right=True), 3
+                ).T
+                if not torch.equal(expected, band_masks) or (band_masks.sum(1) == 0).any():
+                    raise ValueError("Soft band initialization requires three contiguous hard bands")
+                boundaries = (q[cuts - 1] + q[cuts]) * 0.5
+                gaps = torch.cat((boundaries[:1], boundaries.diff(), 1 - boundaries[1:]))
+                if (gaps <= 1e-6).any():
+                    gaps = torch.full_like(gaps, 1 / 3)
+                logits = (gaps - 1e-6).log()
+                logits = logits[:2] - logits[2]
             self.register_buffer("frequency_coordinate", q, persistent=False)
             if band_mode == "learnable_soft":
                 self.band_logits = nn.Parameter(logits)
@@ -304,3 +318,35 @@ class GatedResidualFusion(nn.Module):
         if getattr(self, "collect_diagnostics", False):
             self.gate_mean = gate.float().mean()
         return h_seer + gate * h_graph
+
+
+def build_graph_spectral_branch(config, d_model, patch_len, stride):
+    cache_dir = getattr(config, "graph_spectral_cache_dir", None)
+    channel_order = getattr(config, "model_channel_order", None)
+    if cache_dir is None:
+        raise ValueError(
+            "graph_spectral_cache_dir is required when "
+            "graph_spectral_enabled=True"
+        )
+    if channel_order is None:
+        raise ValueError(
+            "model_channel_order is required to validate graph node order "
+            "when graph_spectral_enabled=True"
+        )
+    return GraphSpectralBranch(
+        d_model=d_model,
+        graph_hidden_dim=int(getattr(config, "graph_hidden_dim", 32)),
+        channel_count=int(config.enc_in),
+        patch_count=int((config.seq_len - patch_len) / stride + 2),
+        seq_len=config.seq_len,
+        patch_len=patch_len,
+        stride=stride,
+        graph_k=int(getattr(config, "graph_spectral_knn_k", 10)),
+        cache_dir=cache_dir,
+        data_path=getattr(config, "graph_spectral_data_path", None),
+        channel_order=list(channel_order),
+        target_channel=getattr(config, "graph_spectral_target_channel", None),
+        energy_router=getattr(config, "graph_spectral_energy_router", False),
+        band_mode=getattr(config, "graph_spectral_band_mode", "fixed_index"),
+        band_sharpness=getattr(config, "graph_spectral_band_sharpness", 20.0),
+    )

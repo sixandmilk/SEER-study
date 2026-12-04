@@ -1,3 +1,3 @@
-__all__ = ["SEER"]
+__all__ = ["SEER", "SEERGraphOnly"]
 
-from ts_benchmark.baselines.seer.seer import SEER
+from ts_benchmark.baselines.seer.seer import SEER, SEERGraphOnly

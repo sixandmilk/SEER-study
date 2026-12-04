@@ -5,6 +5,7 @@ from ts_benchmark.baselines.seer.layers.Embed import (
     AugmentedEmbedding
 )
 from ts_benchmark.baselines.seer.layers.RevIN import RevIN
+from ..layers.graph_prediction_plugin import GraphPredictionPlugin
 from ts_benchmark.baselines.seer.utils.masked_attention import (
     Encoder,
     EncoderLayer,
@@ -119,6 +120,34 @@ class SEERModel(nn.Module):
                 nn.Linear(config.d_model, 1), nn.Sigmoid()
             )
 
+        placement = getattr(config, "graph_spectral_placement", "embedding")
+        if placement not in ("embedding", "prediction"):
+            raise ValueError("graph_spectral_placement must be 'embedding' or 'prediction'")
+        use_plugin = getattr(config, "graph_spectral_enabled", False) and placement == "prediction"
+        checkpoint = getattr(config, "graph_spectral_backbone_checkpoint", None)
+        if checkpoint and not use_plugin:
+            raise ValueError("A graph backbone checkpoint requires the prediction plugin")
+
+        self.backbone_frozen = bool(checkpoint)
+        if checkpoint:
+            state = torch.load(checkpoint, map_location="cpu", weights_only=True)
+            state = {name.removeprefix("module."): value for name, value in state.items()}
+            self.load_state_dict(state)
+            self.requires_grad_(False)
+        self.graph_prediction_plugin = (
+            GraphPredictionPlugin(config) if use_plugin else None
+        )
+        if self.backbone_frozen:
+            self.train()
+
+    def train(self, mode=True):
+        if self.backbone_frozen:
+            super().train(False)
+            self.training = mode
+            self.graph_prediction_plugin.train(mode)
+            return self
+        return super().train(mode)
+
     def replaced_embedding(self, enc_out, score):
         mask_zero = score != 0
         inv = torch.zeros_like(score)
@@ -135,6 +164,12 @@ class SEERModel(nn.Module):
         return enc_out
 
     def forward(self, input, input_mark):
+        output, l_importance = self.backbone_forecast(input, input_mark)
+        if self.graph_prediction_plugin is not None:
+            output = self.graph_prediction_plugin(output)
+        return output, l_importance
+
+    def backbone_forecast(self, input, input_mark):
         # [batch_size, seq_len, n_vars]
         input = self.revin(input, "norm")
         # [batch_size, n_vars, seq_len]
