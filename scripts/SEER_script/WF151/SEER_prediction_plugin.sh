@@ -2,11 +2,11 @@
 set -euo pipefail
 
 # Edit these settings and run this script without arguments.
-MODE="both"  # both: backbone then plugin; backbone or plugin: run one stage
-HORIZONS=(1 2 4 8 16 20)
+MODE="plugin"  # both: backbone then plugin; backbone or plugin: run one stage
+HORIZONS=(1 2 4 8)
 PYTHON_BIN="${PYTHON_BIN:-python}"
 PLUGIN_MAE_WEIGHT="${PLUGIN_MAE_WEIGHT:-0.25}"
-BACKBONE_ROOT="checkpoints/WF151/SEER_backbone"
+BACKBONE_ROOT="checkpoints/WF151/SEER_backbone"  # plugin scans this directory
 
 usage() {
     echo "Usage: $0 (uses the settings at the top of the script)" >&2
@@ -15,7 +15,9 @@ usage() {
     exit 2
 }
 
-if (( $# == 0 )); then
+if (( $# == 0 )) && [[ "$MODE" == plugin ]]; then
+    set -- plugin --discover "$BACKBONE_ROOT"
+elif (( $# == 0 )); then
     set -- "$MODE" --batch "$BACKBONE_ROOT" "${HORIZONS[@]}"
 fi
 (( $# >= 3 )) || usage
@@ -110,7 +112,35 @@ PY
 
 horizons=()
 checkpoints=()
-if [[ "$2" == --batch ]]; then
+if [[ "$2" == --discover && "$mode" == plugin && $# -eq 3 ]]; then
+    shopt -s nullglob
+    while IFS= read -r horizon; do
+        horizon_dir="$3/horizon_$horizon"
+        checkpoint="$horizon_dir/best.pt"
+        # Timestamp directory names sort oldest to newest.
+        for candidate in "$horizon_dir"/*/best.pt; do
+            if [[ -s "$candidate" ]]; then
+                checkpoint="$candidate"
+            fi
+        done
+        if [[ -s "$checkpoint" ]]; then
+            horizons+=("$horizon")
+            checkpoints+=("$checkpoint")
+        fi
+    done < <(
+        for horizon_dir in "$3"/horizon_*/; do
+            name=${horizon_dir%/}
+            name=${name##*/}
+            if [[ "$name" =~ ^horizon_([1-9][0-9]*)$ ]]; then
+                printf '%s\n' "${BASH_REMATCH[1]}"
+            fi
+        done | sort -n
+    )
+    if (( ${#horizons[@]} == 0 )); then
+        echo "No usable backbone checkpoints under: $3" >&2
+        exit 1
+    fi
+elif [[ "$2" == --batch ]]; then
     (( $# >= 4 )) || usage
     checkpoint_root="$3"
     shift 3
@@ -140,5 +170,8 @@ if ! "$PYTHON_BIN" -c 'import sys; print("Python:", sys.executable, flush=True);
 fi
 
 for index in "${!horizons[@]}"; do
+    if [[ "$mode" == plugin ]]; then
+        echo "horizon=${horizons[index]} backbone=${checkpoints[index]}"
+    fi
     run_one "${horizons[index]}" "${checkpoints[index]}"
 done
