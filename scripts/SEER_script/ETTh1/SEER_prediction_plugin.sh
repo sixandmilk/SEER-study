@@ -4,6 +4,7 @@ set -euo pipefail
 # Edit the horizons here, then run this script without arguments.
 HORIZONS=(96 192 336 720)
 PYTHON_BIN="${PYTHON_BIN:-python}"
+PLUGIN_MAE_WEIGHT="${PLUGIN_MAE_WEIGHT:-0.25}"
 
 cd "$(dirname "${BASH_SOURCE[0]}")/../../.."
 
@@ -38,11 +39,11 @@ run_stage() {
     local stage="$1" horizon="$2" backbone_checkpoint="$3"
     local stage_path="$run_path/horizon_$horizon/$stage"
     local params
-    params=$("$PYTHON_BIN" - "$stage" "$horizon" "$stage_path" "$backbone_checkpoint" <<'PY'
+    params=$("$PYTHON_BIN" - "$stage" "$horizon" "$stage_path" "$backbone_checkpoint" "$PLUGIN_MAE_WEIGHT" <<'PY'
 import json
 import sys
 
-stage, horizon_arg, stage_path, backbone_checkpoint = sys.argv[1:]
+stage, horizon_arg, stage_path, backbone_checkpoint, mae_weight = sys.argv[1:]
 horizon = int(horizon_arg)
 # Match the original ETTh1 SEER.sh settings for each horizon.
 variants = {
@@ -65,7 +66,7 @@ if stage == "plugin":
         graph_spectral_enabled=True, graph_spectral_placement="prediction",
         graph_spectral_backbone_checkpoint=backbone_checkpoint,
         graph_prediction_patch_len=(horizon + 15) // 16,
-        graph_spectral_band_mode="learnable_soft", loss="MSE",
+        graph_spectral_band_mode="learnable_soft", loss="MSE_MAE", loss_mae_weight=float(mae_weight),
     )
 print(json.dumps(params))
 PY

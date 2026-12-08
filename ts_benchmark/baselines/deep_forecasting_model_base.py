@@ -27,6 +27,7 @@ logger = logging.getLogger(__name__)
 DEFAULT_HYPER_PARAMS = {
     "use_amp": 0,
     "loss": "MSE",
+    "loss_mae_weight": 0.25,
     "batch_size": 256,
     "lradj": "type3",
     "lr": 0.0001,
@@ -37,6 +38,19 @@ DEFAULT_HYPER_PARAMS = {
     "adj_lr_in_batch": False,
     "parallel_strategy": None,
 }
+
+
+class MSEMAELoss(nn.Module):
+    def __init__(self, mae_weight: float):
+        super().__init__()
+        if not 0 <= mae_weight <= 1:
+            raise ValueError("loss_mae_weight must be between 0 and 1")
+        self.mae_weight = mae_weight
+
+    def forward(self, output, target):
+        mse = nn.functional.mse_loss(output, target)
+        mae = nn.functional.l1_loss(output, target)
+        return (1 - self.mae_weight) * mse + self.mae_weight * mae
 
 
 class Config:
@@ -144,6 +158,14 @@ class DeepForecastingModelBase(ModelBase):
             criterion = nn.MSELoss()
         elif self.config.loss == "MAE":
             criterion = nn.L1Loss()
+        elif self.config.loss == "MSE_MAE":
+            weight = float(self.config.loss_mae_weight)
+            if weight == 0:
+                criterion = nn.MSELoss()
+            elif weight == 1:
+                criterion = nn.L1Loss()
+            else:
+                criterion = MSEMAELoss(weight)
         else:
             criterion = nn.HuberLoss(delta=0.5)
 

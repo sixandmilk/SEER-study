@@ -5,6 +5,7 @@ set -euo pipefail
 MODE="both"  # both: backbone then plugin; backbone or plugin: run one stage
 HORIZONS=(1 2 4 8 16 20)
 PYTHON_BIN="${PYTHON_BIN:-python}"
+PLUGIN_MAE_WEIGHT="${PLUGIN_MAE_WEIGHT:-0.25}"
 BACKBONE_ROOT="checkpoints/WF151/SEER_backbone"
 
 usage() {
@@ -65,11 +66,11 @@ run_one() {
     if [[ "$requested_mode" == both ]]; then
         backbone_checkpoint="checkpoints/$run_path/best.pt"
     fi
-    params=$("$PYTHON_BIN" - "$mode" "$horizon" "$backbone_checkpoint" "$run_path" "${GRAPH_PATCH_LEN:-4}" <<'PY'
+    params=$("$PYTHON_BIN" - "$mode" "$horizon" "$backbone_checkpoint" "$run_path" "${GRAPH_PATCH_LEN:-4}" "$PLUGIN_MAE_WEIGHT" <<'PY'
 import json
 import sys
 
-mode, horizon, checkpoint, run_path, patch_len = sys.argv[1:]
+mode, horizon, checkpoint, run_path, patch_len, mae_weight = sys.argv[1:]
 params = dict(
     batch_size=16, d_ff=512, d_model=256, d_score=32, dropout=0.1,
     e_layers=2, head_dropout=0, pred_len=int(horizon), k=2, lr=0.0001,
@@ -83,7 +84,7 @@ if mode == "plugin":
         graph_spectral_backbone_checkpoint=checkpoint,
         graph_prediction_patch_len=int(patch_len),
         graph_spectral_band_mode="learnable_soft",
-        seer_checkpoint=f"checkpoints/{run_path}/best.pt", loss="MSE",
+        seer_checkpoint=f"checkpoints/{run_path}/best.pt", loss="MSE_MAE", loss_mae_weight=float(mae_weight),
     )
 print(json.dumps(params))
 PY
