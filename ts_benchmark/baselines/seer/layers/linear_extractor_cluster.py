@@ -35,30 +35,27 @@ class SparseDispatcher(object):
     The preceding code sets the output for a particular example b to:
     output[b] = Sum_i(gates[b, i] * experts[i](inputs[b]))
     This class takes advantage of sparsity in the gate matrix by including in the
-    `Tensor`s for expert i only the batch elements for which `gates[b, i] > 0`.
+    `Tensor`s for expert i only the batch elements assigned to that expert.
     """
 
-    def __init__(self, num_experts, gates):
+    def __init__(self, num_experts, gates, selected=None):
         """Create a SparseDispatcher."""
 
         self._gates = gates
         self._num_experts = num_experts
-        # sort experts
-        sorted_experts, index_sorted_experts = torch.nonzero(gates).sort(0)
-        # drop indices
-        _, self._expert_index = sorted_experts.split(1, dim=1)
-        # get according batch index for each expert
-        self._batch_index = torch.nonzero(gates)[index_sorted_experts[:, 1], 0]
-        # calculate num samples that each expert gets
-        self._part_sizes = (gates > 0).sum(0).tolist()
-        # expand gates to match with self._batch_index
+        if selected is None:
+            selected = gates > 0
+        assignments = selected.transpose(0, 1).nonzero()
+        self._expert_index = assignments[:, :1]
+        self._batch_index = assignments[:, 1]
+        self._part_sizes = selected.sum(0).tolist()
         gates_exp = gates[self._batch_index.flatten()]
         self._nonzero_gates = torch.gather(gates_exp, 1, self._expert_index)
 
     def dispatch(self, inp):
         """Create one input Tensor for each expert.
         The `Tensor` for an expert `i` contains the slices of `inp` corresponding
-        to the batch elements `b` where `gates[b, i] > 0`.
+        to the batch elements assigned to expert i.
         Args:
           inp: a `Tensor` of shape "[batch_size, <extra_input_dims>]`
         Returns:
@@ -94,7 +91,7 @@ class SparseDispatcher(object):
         shape = list(expert_out[-1].shape)
         shape[0] = self._gates.size(0)
         zeros = torch.zeros(*shape, requires_grad=True, device=stitched.device)
-        # combine samples that have been processed by the same k experts
+        # Sum the selected experts' contributions for each token.
         combined = zeros.index_add(0, self._batch_index, stitched.float())
         return combined
 
@@ -137,7 +134,15 @@ class Linear_extractor_cluster(nn.Module):
         self.softmax = nn.Softmax(1)
         self.register_buffer("mean", torch.tensor([0.0]))
         self.register_buffer("std", torch.tensor([1.0]))
-        assert self.k <= self.num_experts
+        self.routing_mode = getattr(config, "routing_mode", "topk")
+        self.top_p = getattr(config, "top_p", 0.9)
+        if self.routing_mode not in ("topk", "topp"):
+            raise ValueError("routing_mode must be topk or topp")
+        if self.routing_mode == "topk" and not 1 <= self.k <= self.num_experts:
+            raise ValueError("k must be between 1 and num_experts")
+        if self.routing_mode == "topp" and not 0 < self.top_p <= 1:
+            raise ValueError("top_p must be in (0, 1]")
+        self.routing_histograms = None
 
     def cv_squared(self, x):
         """The squared coefficient of variation of a sample.
@@ -208,7 +213,11 @@ class Linear_extractor_cluster(nn.Module):
         return prob
 
     def noisy_top_k_gating(self, x, train, noise_epsilon=1e-2):
-        """Noisy top-k gating.
+        gates, load, _ = self._route(x, train, noise_epsilon)
+        return gates, load
+
+    def _route(self, x, train, noise_epsilon=1e-2):
+        """Route patches using top-k or top-p, with optional training noise.
         See paper: https://arxiv.org/abs/1701.06538.
         Args:
           x: input Tensor with shape [batch_size, input_size]
@@ -217,6 +226,7 @@ class Linear_extractor_cluster(nn.Module):
         Returns:
           gates: a Tensor with shape [batch_size, num_experts]
           load: a Tensor with shape [num_experts]
+          selected: a boolean assignment mask with the same shape as gates
         """
         clean_logits = self.gate(x)
 
@@ -229,8 +239,20 @@ class Linear_extractor_cluster(nn.Module):
         else:
             logits = clean_logits
 
-        # calculate topk + 1 that will be needed for the noisy gates
         logits = self.softmax(logits)
+        if self.routing_mode == "topp":
+            sorted_probs, indices = logits.sort(dim=1, descending=True)
+            cumulative = sorted_probs.cumsum(dim=1)
+            keep = torch.ones_like(sorted_probs, dtype=torch.bool)
+            if self.top_p < 1:
+                keep[:, 1:] = cumulative[:, :-1] < self.top_p
+            weights = sorted_probs.masked_fill(~keep, 0)
+            weights = weights / weights.sum(dim=1, keepdim=True)
+            gates = torch.zeros_like(logits).scatter(1, indices, weights)
+            selected = torch.zeros_like(keep).scatter(1, indices, keep)
+            return gates, selected.sum(0), selected
+
+        # The extra entry supplies the noisy top-k load estimator's threshold.
         top_logits, top_indices = logits.topk(min(self.k + 1, self.num_experts), dim=1)
         top_k_logits = top_logits[:, : self.k]
         top_k_indices = top_indices[:, : self.k]
@@ -249,7 +271,7 @@ class Linear_extractor_cluster(nn.Module):
             ).sum(0)
         else:
             load = self._gates_to_load(gates)
-        return gates, load
+        return gates, load, gates > 0
 
     def forward(self, x, loss_coef=1):
         """Args:
@@ -263,16 +285,26 @@ class Linear_extractor_cluster(nn.Module):
         training loss of the model.  The backpropagation of this loss
         encourages all experts to be approximately equally used across a batch.
         """
-        gates, load = self.noisy_top_k_gating(x, self.training)
+        gates, load, selected = self._route(x, self.training)
+        if self.routing_histograms is not None:
+            with torch.no_grad():
+                counts = selected.sum(dim=1)
+                histogram = torch.zeros(
+                    self.num_experts + 1, device=x.device, dtype=torch.long
+                )
+                histogram.scatter_add_(0, counts, torch.ones_like(counts))
+                if x.device in self.routing_histograms:
+                    self.routing_histograms[x.device].add_(histogram)
+                else:
+                    self.routing_histograms[x.device] = histogram
         # calculate importance loss
         importance = gates.sum(0)
         loss = self.cv_squared(importance) + self.cv_squared(load)
         loss *= loss_coef
 
-        dispatcher = SparseDispatcher(self.num_experts, gates)
+        dispatcher = SparseDispatcher(self.num_experts, gates, selected)
         expert_inputs = dispatcher.dispatch(x)
 
-        gates = dispatcher.expert_to_gates()
         expert_outputs = [
             self.experts[i](expert_inputs[i]) for i in range(self.num_experts)
         ]

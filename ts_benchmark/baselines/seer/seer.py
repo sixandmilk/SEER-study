@@ -1,3 +1,7 @@
+from pathlib import Path
+
+import torch
+
 from ts_benchmark.baselines.deep_forecasting_model_base import DeepForecastingModelBase
 from ts_benchmark.baselines.seer.models.seer_model import SEERModel
 
@@ -26,6 +30,9 @@ MODEL_HYPER_PARAMS = {
     "num_experts": 4,
     "noisy_gating": True,
     "k": 1,
+    "routing_mode": "topk",
+    "top_p": 0.9,
+    "checkpoint_path": None,
     "CI": True,
     "parallel_strategy": "DP",
     "loss": "MAE",
@@ -62,7 +69,55 @@ class SEER(DeepForecastingModelBase):
         """
         Initializes the underlying SEERModel instance using the unified configuration.
         """
-        return SEERModel(self.config)
+        model = SEERModel(self.config)
+        cluster = model.augmented_embedding.cluster
+        setting = f"k={cluster.k}" if cluster.routing_mode == "topk" else f"p={cluster.top_p}"
+        print(
+            f"SEER routing mode={cluster.routing_mode} {setting} "
+            f"routing_experts={cluster.num_experts} shared_experts=1"
+        )
+        return model
+
+    def _routing_cluster(self):
+        model = self.model
+        if isinstance(model, torch.nn.DataParallel):
+            model = model.module
+        return model.augmented_embedding.cluster
+
+    def _start_epoch_phase(self):
+        # DataParallel replicas share this dictionary and update separate device entries.
+        self._routing_cluster().routing_histograms = {}
+
+    def _finish_epoch_phase(self, epoch, phase, loss=None):
+        cluster = self._routing_cluster()
+        histograms = cluster.routing_histograms
+        cluster.routing_histograms = None
+        counts = torch.zeros(cluster.num_experts + 1, dtype=torch.long)
+        for histogram in histograms.values():
+            counts += histogram.cpu()
+        total = int(counts.sum())
+        prefix = f"SEER routing epoch={epoch} phase={phase} tokens={total}"
+        if not total:
+            print(prefix)
+        else:
+            active = counts.nonzero().flatten()
+            mean = int((counts * torch.arange(counts.numel())).sum()) / total
+            shares = " ".join(
+                f"{i}={int(counts[i]) / total:.6%}" for i in range(1, counts.numel())
+            )
+            print(f"{prefix} mean={mean:.6f} min={int(active[0])} max={int(active[-1])} {shares}")
+        if loss is not None:
+            print(f"SEER validation_loss {loss:.12g}")
+
+    def save_checkpoint(self, model):
+        checkpoint = super().save_checkpoint(model)
+        if self.config.checkpoint_path:
+            path = Path(self.config.checkpoint_path)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            temporary = path.with_suffix(".tmp")
+            torch.save(checkpoint, temporary)
+            temporary.replace(path)
+        return checkpoint
 
     def _process(self, input, target, input_mark, target_mark):
         """
@@ -89,5 +144,5 @@ class SEER(DeepForecastingModelBase):
         # consistent with the original implementation's logic.
         out_loss = {"output": output}
         if self.model.training:
-            out_loss["additional_loss"] = loss_importance
+            out_loss["additional_loss"] = loss_importance.mean()
         return out_loss

@@ -345,6 +345,12 @@ class DeepForecastingModelBase(ModelBase):
         self.model.train()
         return total_loss
 
+    def _start_epoch_phase(self):
+        pass
+
+    def _finish_epoch_phase(self, epoch, phase, loss=None):
+        pass
+
     def forecast_fit(
         self,
         train_valid_data: pd.DataFrame,
@@ -440,6 +446,7 @@ class DeepForecastingModelBase(ModelBase):
 
         for epoch in range(config.num_epochs):
             self.model.train()
+            self._start_epoch_phase()
             # for input, target, input_mark, target_mark in train_data_loader:
             for i, (input, target, input_mark, target_mark) in enumerate(
                 self.train_data_loader
@@ -476,8 +483,11 @@ class DeepForecastingModelBase(ModelBase):
                 if self.config.lradj == "TST":
                     self._adjust_lr(optimizer, epoch + 1, config)
 
+            self._finish_epoch_phase(epoch + 1, "train")
             if train_ratio_in_tv != 1:
+                self._start_epoch_phase()
                 valid_loss = self.validate(valid_data_loader, series_dim, criterion)
+                self._finish_epoch_phase(epoch + 1, "validation", valid_loss)
                 improved = self.early_stopping(valid_loss, self.model)
                 if improved:
                     self.check_point = self.save_checkpoint(self.model)
