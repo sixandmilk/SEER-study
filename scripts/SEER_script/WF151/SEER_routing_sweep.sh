@@ -2,18 +2,33 @@
 set -u
 set -o pipefail
 
-routing_modes=(topk topp)
+routing_modes=(topp)    #(topk topp)
 top_k_values=(2)
-top_p_values=(0.7 0.8 0.9)
+top_p_values=(0.6 0.7)
 seeds=(2021)
-horizons=(24 48 96 192)
-routing_experts=4
+horizons=(1 2 4 8 16)
+num_test=1440
+recent_years=1
+routing_experts=8
 shared_experts=1
 
 cd "$(dirname "${BASH_SOURCE[0]}")/../../.." || exit 1
-mkdir -p logs/WF151/SEER-routing || exit 1
-batch_dir=$(mktemp -d logs/WF151/SEER-routing/batch.XXXXXXXX) || exit 1
-batch_id=${batch_dir##*/}
+export CUDA_VISIBLE_DEVICES=0
+
+batch_root="logs/WF151/SEER-routing"
+mkdir -p "$batch_root" || exit 1
+timestamp=$(date '+%Y-%m-%d_%H-%M-%S') || exit 1
+batch_id="batch.$timestamp"
+suffix=1
+while ! mkdir "$batch_root/$batch_id" 2>/dev/null; do
+    if [[ ! -d "$batch_root/$batch_id" ]]; then
+        printf 'Cannot create batch directory %s\n' "$batch_root/$batch_id" >&2
+        exit 1
+    fi
+    batch_id="batch.${timestamp}_$suffix"
+    ((suffix += 1))
+done
+batch_dir="$batch_root/$batch_id"
 validation_scores="$batch_dir/validation.tsv"
 : > "$validation_scores" || exit 1
 succeeded=()
@@ -30,12 +45,12 @@ run_experiment() {
     log="$batch_dir/$id.log"
     relative="WF151/SEER-routing/$batch_id/$id"
     checkpoint="checkpoints/$relative/best.pt"
-    params="$base_params, \"routing_mode\": \"$mode\", \"$option\": $value, \"horizon\": $horizon, \"checkpoint_path\": \"$checkpoint\"}"
+    params="$base_params, \"routing_mode\": \"$mode\", \"$option\": $value, \"pred_len\": $horizon, \"checkpoint_path\": \"$checkpoint\"}"
     if {
         printf 'Experiment %s dataset=WF151.csv %s=%s seed=%s horizon=%s routing_experts=%s shared_experts=%s\n' \
             "$id" "$option" "$value" "$seed" "$horizon" "$routing_experts" "$shared_experts"
         python -u ./scripts/run_benchmark.py --config-path rolling_forecast_config.json \
-            --data-name-list WF151.csv --strategy-args "{\"horizon\": $horizon}" \
+            --data-name-list WF151.csv --strategy-args "{\"horizon\": $horizon, \"num_test\": $num_test, \"recent_years\": ${recent_years}}" \
             --model-name seer.SEER --model-hyper-params "$params" --seed "$seed" \
             --gpus 0 --num-workers 1 --timeout 60000 --save-path "$relative"
     } 2>&1 | tee "$log" &&
@@ -104,4 +119,6 @@ for horizon in horizons:
         print(f"horizon={horizon} no candidate completed all seeds")
 PY
 } | tee "$batch_dir/summary.log" || exit 1
+python ./scripts/SEER_script/export_routing_metrics.py "result/WF151/SEER-routing/$batch_id" \
+    --succeeded "${succeeded[@]}" --failed "${failed[@]}" | tee -a "$batch_dir/summary.log" || exit 1
 (( ${#failed[@]} == 0 ))

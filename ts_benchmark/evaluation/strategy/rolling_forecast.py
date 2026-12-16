@@ -176,12 +176,16 @@ class RollingForecast(ForecastingStrategy):
         "horizon",
         "tv_ratio",
         "num_test",
+        "recent_years",
         "train_ratio_in_tv",
         "stride",
         "num_rollings",
         "save_true_pred",
         "target_channel",
     ]
+
+    def __init__(self, strategy_config, evaluator):
+        super().__init__({"recent_years": None, **strategy_config}, evaluator)
 
     @staticmethod
     def _get_index(
@@ -292,6 +296,22 @@ class RollingForecast(ForecastingStrategy):
         :param series_name: the name of the target series.
         :return: The evaluation results.
         """
+        recent_years = self._get_scalar_config_value("recent_years", series_name)
+        if recent_years is not None:
+            if type(recent_years) is not int or recent_years < 1:
+                raise ValueError("recent_years must be a positive integer")
+            if not isinstance(series.index, pd.DatetimeIndex) or series.empty:
+                raise ValueError("recent_years requires a nonempty datetime index")
+            end = series.index.max()
+            start = end - pd.DateOffset(years=recent_years)
+            series = series.loc[series.index > start]
+            # The source metadata still describes the full series.
+            meta_info = None
+            print(
+                f"{series_name} recent_years={recent_years} "
+                f"range={series.index.min()} to {end} observations={len(series)}"
+            )
+
         model = model_factory()
         if model.batch_forecast.__annotations__.get("not_implemented_batch"):
             return self._eval_sample(series, meta_info, model, series_name)

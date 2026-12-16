@@ -10,9 +10,20 @@ horizons=(96 192 336 720)
 shared_experts=1
 
 cd "$(dirname "${BASH_SOURCE[0]}")/../../.." || exit 1
-mkdir -p logs/ETTh1/SEER-routing || exit 1
-batch_dir=$(mktemp -d logs/ETTh1/SEER-routing/batch.XXXXXXXX) || exit 1
-batch_id=${batch_dir##*/}
+batch_root="logs/ETTh1/SEER-routing"
+mkdir -p "$batch_root" || exit 1
+timestamp=$(date '+%Y-%m-%d_%H-%M-%S') || exit 1
+batch_id="batch.$timestamp"
+suffix=1
+while ! mkdir "$batch_root/$batch_id" 2>/dev/null; do
+    if [[ ! -d "$batch_root/$batch_id" ]]; then
+        printf 'Cannot create batch directory %s\n' "$batch_root/$batch_id" >&2
+        exit 1
+    fi
+    batch_id="batch.${timestamp}_$suffix"
+    ((suffix += 1))
+done
+batch_dir="$batch_root/$batch_id"
 validation_scores="$batch_dir/validation.tsv"
 : > "$validation_scores" || exit 1
 succeeded=()
@@ -116,4 +127,6 @@ for horizon in horizons:
         print(f"horizon={horizon} no candidate completed all seeds")
 PY
 } | tee "$batch_dir/summary.log" || exit 1
+python ./scripts/SEER_script/export_routing_metrics.py "result/ETTh1/SEER-routing/$batch_id" \
+    --succeeded "${succeeded[@]}" --failed "${failed[@]}" | tee -a "$batch_dir/summary.log" || exit 1
 (( ${#failed[@]} == 0 ))
