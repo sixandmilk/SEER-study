@@ -1,9 +1,11 @@
+import csv
 from pathlib import Path
 
 import torch
 
 from ts_benchmark.baselines.deep_forecasting_model_base import DeepForecastingModelBase
 from ts_benchmark.baselines.seer.models.seer_model import SEERModel
+from ts_benchmark.baselines.seer.routing_stats import RoutingStats
 
 # model hyper params
 MODEL_HYPER_PARAMS = {
@@ -32,6 +34,10 @@ MODEL_HYPER_PARAMS = {
     "k": 1,
     "routing_mode": "topk",
     "top_p": 0.9,
+    "moe_balance_type": "original",
+    "xcpd_balance_weight": 1.0,
+    "xcpd_balance_eps": 1e-8,
+    "routing_stats_path": None,
     "checkpoint_path": None,
     "CI": True,
     "parallel_strategy": "DP",
@@ -71,10 +77,14 @@ class SEER(DeepForecastingModelBase):
         """
         model = SEERModel(self.config)
         cluster = model.augmented_embedding.cluster
+        self._stats_started = False
         setting = f"k={cluster.k}" if cluster.routing_mode == "topk" else f"p={cluster.top_p}"
         print(
             f"SEER routing mode={cluster.routing_mode} {setting} "
-            f"routing_experts={cluster.num_experts} shared_experts=1"
+            f"routing_experts={cluster.num_experts} shared_experts=1 "
+            f"horizon={self.config.pred_len} moe_balance_type={cluster.moe_balance_type} "
+            f"xcpd_balance_weight={cluster.xcpd_balance_weight} "
+            f"xcpd_balance_eps={cluster.xcpd_balance_eps} noisy_gating={cluster.noisy_gating}"
         )
         return model
 
@@ -85,29 +95,60 @@ class SEER(DeepForecastingModelBase):
         return model.augmented_embedding.cluster
 
     def _start_epoch_phase(self):
-        # DataParallel replicas share this dictionary and update separate device entries.
-        self._routing_cluster().routing_histograms = {}
+        cluster = self._routing_cluster()
+        detailed = cluster.moe_balance_type == "xcpd" or bool(self.config.routing_stats_path)
+        cluster.routing_stats = RoutingStats(cluster.num_experts, detailed)
 
     def _finish_epoch_phase(self, epoch, phase, loss=None):
         cluster = self._routing_cluster()
-        histograms = cluster.routing_histograms
-        cluster.routing_histograms = None
-        counts = torch.zeros(cluster.num_experts + 1, dtype=torch.long)
-        for histogram in histograms.values():
-            counts += histogram.cpu()
-        total = int(counts.sum())
-        prefix = f"SEER routing epoch={epoch} phase={phase} tokens={total}"
-        if not total:
+        stats = cluster.routing_stats
+        cluster.routing_stats = None
+        metrics = stats.summary()
+        prefix = f"SEER routing epoch={epoch} phase={phase} tokens={metrics['tokens']}"
+        if not metrics["tokens"]:
             print(prefix)
         else:
-            active = counts.nonzero().flatten()
-            mean = int((counts * torch.arange(counts.numel())).sum()) / total
             shares = " ".join(
-                f"{i}={int(counts[i]) / total:.6%}" for i in range(1, counts.numel())
+                f"{i}={metrics[f'active_{i}_ratio']:.6%}"
+                for i in range(1, cluster.num_experts + 1)
             )
-            print(f"{prefix} mean={mean:.6f} min={int(active[0])} max={int(active[-1])} {shares}")
+            print(
+                f"{prefix} mean={metrics['mean_active_experts']:.6f} "
+                f"min={metrics['min_active_experts']} max={metrics['max_active_experts']} {shares}"
+            )
+            if stats.detailed:
+                self._log_routing_metrics(epoch, phase, cluster, metrics)
         if loss is not None:
             print(f"SEER validation_loss {loss:.12g}")
+
+    def _log_routing_metrics(self, epoch, phase, cluster, metrics):
+        row = {
+            "epoch": epoch,
+            "phase": phase,
+            "horizon": self.config.pred_len,
+            "routing_type": cluster.routing_mode,
+            "num_experts": cluster.num_experts,
+            "k": cluster.k if cluster.routing_mode == "topk" else None,
+            "top_p": cluster.top_p if cluster.routing_mode == "topp" else None,
+            "moe_balance_type": cluster.moe_balance_type,
+            "xcpd_balance_weight": cluster.xcpd_balance_weight,
+            "xcpd_balance_eps": cluster.xcpd_balance_eps,
+            **metrics,
+            "applied_aux_loss": metrics["aux_loss"] if phase == "train" else 0.0,
+        }
+        print("SEER routing_stats " + " ".join(
+            f"{key}={value}" for key, value in row.items() if value is not None
+        ))
+        if self.config.routing_stats_path:
+            path = Path(self.config.routing_stats_path)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            mode = "a" if self._stats_started else "x"
+            with path.open(mode, newline="", encoding="utf-8") as stream:
+                writer = csv.DictWriter(stream, fieldnames=list(row))
+                if not self._stats_started:
+                    writer.writeheader()
+                writer.writerow(row)
+            self._stats_started = True
 
     def save_checkpoint(self, model):
         checkpoint = super().save_checkpoint(model)
@@ -132,10 +173,10 @@ class SEER(DeepForecastingModelBase):
         Returns:
             dict: A dictionary containing the model's raw output and any additional loss.
                   - 'output': The forecasting result from the model.
-                  - 'additional_loss': The importance loss from the model, to be added to the main loss.
+                  - 'additional_loss': The complete routing auxiliary loss during training.
         """
         # SEERModel's forward pass requires 'input' and 'input_mark'.
-        output, loss_importance = self.model(input, input_mark)
+        output, aux_loss = self.model(input, input_mark)
 
         # The training loop in the base class expects a dictionary.
         # It will use 'output' to calculate the primary loss (e.g., MSE, MAE)
@@ -144,5 +185,5 @@ class SEER(DeepForecastingModelBase):
         # consistent with the original implementation's logic.
         out_loss = {"output": output}
         if self.model.training:
-            out_loss["additional_loss"] = loss_importance.mean()
+            out_loss["additional_loss"] = aux_loss.mean()
         return out_loss

@@ -1,3 +1,5 @@
+import math
+
 import torch
 import torch.nn as nn
 from torch.distributions.normal import Normal
@@ -5,6 +7,14 @@ from ..layers.linear_pattern_extractor import Linear_extractor as expert
 from ..layers.distributional_router_encoder import encoder
 from ..layers.RevIN import RevIN
 from einops import rearrange
+
+
+def xcpd_balance_loss(router_probs, eps=1e-8):
+    """Equation (13): average the per-patch CV over all leading dimensions."""
+    probs = router_probs.float().reshape(-1, router_probs.shape[-1])
+    mean = probs.mean(dim=-1)
+    std = probs.std(dim=-1, unbiased=False)
+    return (std / (mean + eps)).mean()
 
 
 class SparseDispatcher(object):
@@ -142,7 +152,16 @@ class Linear_extractor_cluster(nn.Module):
             raise ValueError("k must be between 1 and num_experts")
         if self.routing_mode == "topp" and not 0 < self.top_p <= 1:
             raise ValueError("top_p must be in (0, 1]")
-        self.routing_histograms = None
+        self.moe_balance_type = getattr(config, "moe_balance_type", "original")
+        self.xcpd_balance_weight = getattr(config, "xcpd_balance_weight", 1.0)
+        self.xcpd_balance_eps = getattr(config, "xcpd_balance_eps", 1e-8)
+        if self.moe_balance_type not in ("original", "xcpd"):
+            raise ValueError("moe_balance_type must be original or xcpd")
+        if not math.isfinite(self.xcpd_balance_weight) or self.xcpd_balance_weight < 0:
+            raise ValueError("xcpd_balance_weight must be finite and nonnegative")
+        if not math.isfinite(self.xcpd_balance_eps) or self.xcpd_balance_eps <= 0:
+            raise ValueError("xcpd_balance_eps must be finite and positive")
+        self.routing_stats = None
 
     def cv_squared(self, x):
         """The squared coefficient of variation of a sample.
@@ -217,6 +236,10 @@ class Linear_extractor_cluster(nn.Module):
         return gates, load
 
     def _route(self, x, train, noise_epsilon=1e-2):
+        gates, load, selected, _ = self._route_with_probs(x, train, noise_epsilon)
+        return gates, load, selected
+
+    def _route_with_probs(self, x, train, noise_epsilon=1e-2):
         """Route patches using top-k or top-p, with optional training noise.
         See paper: https://arxiv.org/abs/1701.06538.
         Args:
@@ -227,6 +250,7 @@ class Linear_extractor_cluster(nn.Module):
           gates: a Tensor with shape [batch_size, num_experts]
           load: a Tensor with shape [num_experts]
           selected: a boolean assignment mask with the same shape as gates
+          router_probs: full float32 probabilities before truncation
         """
         clean_logits = self.gate(x)
 
@@ -235,43 +259,47 @@ class Linear_extractor_cluster(nn.Module):
             noise_stddev = self.softplus(raw_noise_stddev) + noise_epsilon
             noise = torch.randn_like(clean_logits)
             noisy_logits = clean_logits + (noise * noise_stddev)
-            logits = noisy_logits
+            router_logits = noisy_logits
         else:
-            logits = clean_logits
+            router_logits = clean_logits
 
-        logits = self.softmax(logits)
+        # Keep selection in its original precision. Both paths use the same noise.
+        router_probs = torch.softmax(router_logits.float(), dim=-1)
+        selection_probs = router_probs
+        if router_logits.dtype != torch.float32:
+            selection_probs = self.softmax(router_logits)
         if self.routing_mode == "topp":
-            sorted_probs, indices = logits.sort(dim=1, descending=True)
+            sorted_probs, indices = selection_probs.sort(dim=1, descending=True)
             cumulative = sorted_probs.cumsum(dim=1)
             keep = torch.ones_like(sorted_probs, dtype=torch.bool)
             if self.top_p < 1:
                 keep[:, 1:] = cumulative[:, :-1] < self.top_p
             weights = sorted_probs.masked_fill(~keep, 0)
             weights = weights / weights.sum(dim=1, keepdim=True)
-            gates = torch.zeros_like(logits).scatter(1, indices, weights)
+            gates = torch.zeros_like(selection_probs).scatter(1, indices, weights)
             selected = torch.zeros_like(keep).scatter(1, indices, keep)
-            return gates, selected.sum(0), selected
+            return gates, selected.sum(0), selected, router_probs
 
         # The extra entry supplies the noisy top-k load estimator's threshold.
-        top_logits, top_indices = logits.topk(min(self.k + 1, self.num_experts), dim=1)
+        top_logits, top_indices = selection_probs.topk(min(self.k + 1, self.num_experts), dim=1)
         top_k_logits = top_logits[:, : self.k]
         top_k_indices = top_indices[:, : self.k]
         top_k_gates = top_k_logits / (
             top_k_logits.sum(1, keepdim=True) + 1e-6
         )  # normalization
 
-        zeros = torch.zeros_like(logits, requires_grad=True)
+        zeros = torch.zeros_like(selection_probs, requires_grad=True)
         gates = zeros.scatter(1, top_k_indices, top_k_gates)
 
-        if self.noisy_gating and self.k < self.num_experts and train:  # 这一步作用
-            load = (
-                self._prob_in_top_k(
+        if self.noisy_gating and self.k < self.num_experts and train:
+            # E4 reports the legacy estimate but does not optimize it.
+            with torch.set_grad_enabled(torch.is_grad_enabled() and self.moe_balance_type == "original"):
+                load = self._prob_in_top_k(
                     clean_logits, noisy_logits, noise_stddev, top_logits
-                )
-            ).sum(0)
+                ).sum(0)
         else:
             load = self._gates_to_load(gates)
-        return gates, load, gates > 0
+        return gates, load, gates > 0, router_probs
 
     def forward(self, x, loss_coef=1):
         """Args:
@@ -285,22 +313,28 @@ class Linear_extractor_cluster(nn.Module):
         training loss of the model.  The backpropagation of this loss
         encourages all experts to be approximately equally used across a batch.
         """
-        gates, load, selected = self._route(x, self.training)
-        if self.routing_histograms is not None:
-            with torch.no_grad():
-                counts = selected.sum(dim=1)
-                histogram = torch.zeros(
-                    self.num_experts + 1, device=x.device, dtype=torch.long
-                )
-                histogram.scatter_add_(0, counts, torch.ones_like(counts))
-                if x.device in self.routing_histograms:
-                    self.routing_histograms[x.device].add_(histogram)
-                else:
-                    self.routing_histograms[x.device] = histogram
-        # calculate importance loss
+        gates, load, selected, router_probs = self._route_with_probs(x, self.training)
         importance = gates.sum(0)
-        loss = self.cv_squared(importance) + self.cv_squared(load)
-        loss *= loss_coef
+        importance_loss = self.cv_squared(importance)
+        if self.moe_balance_type == "original":
+            load_loss = self.cv_squared(load)
+            penalty = load_loss
+        else:
+            balance_loss = xcpd_balance_loss(router_probs, self.xcpd_balance_eps)
+            penalty = self.xcpd_balance_weight * balance_loss
+        loss = (importance_loss + penalty) * loss_coef
+
+        if self.routing_stats is not None:
+            with torch.no_grad():
+                self.routing_stats.record_selections(selected)
+                if self.routing_stats.detailed:
+                    if self.moe_balance_type == "original":
+                        balance_loss = xcpd_balance_loss(router_probs, self.xcpd_balance_eps)
+                    else:
+                        load_loss = self.cv_squared(load)
+                    self.routing_stats.record_metrics(
+                        router_probs, importance_loss, load_loss, balance_loss, loss
+                    )
 
         dispatcher = SparseDispatcher(self.num_experts, gates, selected)
         expert_inputs = dispatcher.dispatch(x)
